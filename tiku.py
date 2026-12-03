@@ -73,10 +73,50 @@ def _load_formula_text() -> dict[str, str]:
     return _formula_text
 
 
+def _formula_quality(v: str) -> bool:
+    """判断公式文本是否可信可用（防止乱码污染题目）。
+
+    可信：数字/百分比、算术式、单字母变量、含中文的常见公式。
+    不可信：连续乱码字母（如 ynay、aa7、=.xa3(2）。
+    """
+    v = v.strip()
+    if not v:
+        return False
+    if len(v) > 40:  # 过长基本是识别错乱
+        return False
+    # 单个安全符号：→ − = % < > 等
+    if len(v) == 1 and v in "→←↑↓−—+=-*/×÷<>≈≤≥=%π°√":
+        return True
+    # 字母嵌在数字中间 = 乱码（如 49q6061）
+    if re.search(r"\d[a-z]\d", v):
+        return False
+    # 百分比 / 纯数字（可带比较符）：如 3.4%、55、≥20
+    if re.fullmatch(r"[≈<>=≤≥]*\d+(?:\.\d+)?%?", v):
+        return True
+    # 纯算术表达式（无字母）：如 35+13=48、(8329-420)/420
+    if re.fullmatch(r"[0-9+\-*/×÷=<>≈.()%°√π ]+", v):
+        return True
+    # 单个字母数字：x、y、a、5 等
+    if len(v) == 1 and v.isalnum():
+        return True
+    # 单字母变量参与的表达式：x=33-6、1350×0.2×(1+a)
+    # 去掉孤立单字母后若是纯算术，且原串无 3+ 连续字母
+    stripped = re.sub(r"(?<![a-z])[a-z](?![a-z])", "", v)
+    if not re.search(r"[a-z]{3,}", v) and stripped and re.fullmatch(
+        r"[0-9+\-*/×÷=<>≈.()%°√π ]+", stripped
+    ):
+        return True
+    # 中文公式：如 =现期量/(1+r)、增长率=（现期-基期）/基期
+    if re.search(r"[一-鿿]", v) and re.search(r"[=/()×÷+\-]", v):
+        if not re.search(r"[a-z]{3,}", re.sub(r"[一-鿿]", "", v)):
+            return True
+    return False
+
+
 def formula_to_text(fname: str) -> str | None:
-    """公式图文件名 → 可读文本；无映射返回 None。"""
+    """公式图文件名 → 可信文本；无映射或不可信返回 None。"""
     text = _load_formula_text().get(fname, "").strip()
-    if not text or text in ("-", "--", ":", "|"):
+    if not _formula_quality(text):
         return None
     return text
 
@@ -105,32 +145,29 @@ def img_to_text(fname: str) -> str | None:
     return text or None
 
 
-def render_markup(text: str, show_images: bool = True) -> str:
-    """渲染占位符：
-    - {{tex:xx}} 公式图 → 公式文本映射（OCR）
-    - {{img:xx}} 题图 → 人工标注文本；无标注则直接删除占位
+def render_markup(text: str) -> str:
+    """渲染占位符（纯文本，无图片渲染）：
+    - {{tex:xx}} 公式 → 可信文本内联；不可信显示〔式〕
+    - {{img:xx}} 题图 → 标注文本内联；无标注显示〔图〕
     """
     if not text:
         return ""
 
     def repl_tex(m: re.Match) -> str:
-        fname = m.group(1)
-        t = formula_to_text(fname)
+        t = formula_to_text(m.group(1))
         if t is not None:
             return cyan(t) if supports_color() else t
-        return ""  # 无文本则删除
+        return dim("〔式〕") if supports_color() else "〔式〕"
 
     def repl_img(m: re.Match) -> str:
-        if not show_images:
-            return ""
         t = img_to_text(m.group(1))
         if t is not None:
             return cyan(t) if supports_color() else t
-        return ""  # 无标注则删除
+        return dim("〔图〕") if supports_color() else "〔图〕"
 
     out = re.sub(r"\{\{tex:([^}]+)\}\}", repl_tex, text)
     out = re.sub(r"\{\{img:([^}]+)\}\}", repl_img, out)
-    # 清理因删除占位产生的连续空白
+    # 清理多余空白
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"\n{3,}", "\n\n", out)
     return out
@@ -176,6 +213,9 @@ def list_papers(conn, module: str, year: str) -> list[tuple[str, int]]:
     ).fetchall()
 
 
+COMPLETE_ONLY = True   # 默认只刷信息完整的题（题干/选项无未解析图形）
+
+
 def fetch_questions(
     conn,
     module: str | None = None,
@@ -186,6 +226,8 @@ def fetch_questions(
 ) -> list[sqlite3.Row]:
     sql = "SELECT * FROM questions WHERE answer!=''"
     args: list = []
+    if COMPLETE_ONLY:
+        sql += " AND img_unresolved=0"
     if module:
         sql += " AND module=?"
         args.append(module)
@@ -233,7 +275,7 @@ def choose(title: str, options: list[tuple[str, object]]) -> object | None:
         print(red("输入无效，请重试"))
 
 
-def show_question(q: sqlite3.Row, no: int, total: int, show_img: bool) -> str | None:
+def show_question(q: sqlite3.Row, no: int, total: int) -> str | None:
     """出题并收答案。返回 'QUIT' / 答案字母 / None(跳过)。"""
     print()
     print(bold(f"┌── 第 {no}/{total} 题 ──"))
@@ -254,10 +296,10 @@ def show_question(q: sqlite3.Row, no: int, total: int, show_img: bool) -> str | 
     material = q["material"] or ""
     if material.strip():
         print(cyan("│ 【材料】"))
-        print(render_markup(material, show_img))
+        print(render_markup(material))
         print()
 
-    stem = render_markup(q["stem"] or "", show_img)
+    stem = render_markup(q["stem"] or "")
     print(bold("│ 题干:"))
     for line in stem.splitlines():
         print("│ " + line)
@@ -265,7 +307,7 @@ def show_question(q: sqlite3.Row, no: int, total: int, show_img: bool) -> str | 
     opts = json.loads(q["options_json"] or "{}")
     print()
     for k in sorted(opts):
-        body = render_markup(strip_checks(opts[k]), show_img)
+        body = render_markup(strip_checks(opts[k]))
         # 多行选项缩进
         lines = body.splitlines() or [""]
         print(f"│ {cyan(k)}. {lines[0]}")
@@ -289,7 +331,7 @@ def show_question(q: sqlite3.Row, no: int, total: int, show_img: bool) -> str | 
         print(red(f"请输入 {'/'.join(valid)} / s / ? / q"))
 
 
-def reveal(q: sqlite3.Row, show_img: bool) -> None:
+def reveal(q: sqlite3.Row) -> None:
     ans = q["answer"]
     opts = json.loads(q["options_json"] or "{}")
     print()
@@ -299,21 +341,20 @@ def reveal(q: sqlite3.Row, show_img: bool) -> None:
     analysis = q["analysis"] or ""
     if analysis:
         print(cyan("【解析】"))
-        print(render_markup(analysis, show_img))
+        print(render_markup(analysis))
     print()
 
 
 def quiz_loop(
     conn,
     rows: list[sqlite3.Row],
-    show_img: bool = True,
 ) -> dict:
     total = len(rows)
     correct = wrong = skipped = 0
     wrong_list: list[sqlite3.Row] = []
 
     for i, q in enumerate(rows, 1):
-        r = show_question(q, i, total, show_img)
+        r = show_question(q, i, total)
         if r == "QUIT":
             break
         if r is None:
@@ -321,7 +362,7 @@ def quiz_loop(
             print(dim("已跳过"))
             continue
         if r == "SHOW":
-            reveal(q, show_img)
+            reveal(q)
             valid = sorted(json.loads(q["options_json"] or "{}").keys()) or list("ABCD")
             while True:
                 raw = prompt("你的答案> ").strip().lower()
@@ -349,7 +390,7 @@ def quiz_loop(
             wrong += 1
             wrong_list.append(q)
             print(red(f"✘ 错误 · 你的 {r} · 正确 {ans}"))
-            reveal(q, show_img)
+            reveal(q)
 
     # 小结
     done = correct + wrong
@@ -366,12 +407,16 @@ def quiz_loop(
 
 # ── 菜单 ──────────────────────────────────────────────
 def menu_main(conn) -> None:
+    global COMPLETE_ONLY
     while True:
         print()
         print(bold("════════ 公务员行测 · 真题刷题 ══════"))
         print(f"  题库: {DB}")
         n = conn.execute("SELECT COUNT(*) FROM questions WHERE answer!=''").fetchone()[0]
-        print(f"  可刷题目: {bold(str(n))} 道")
+        nc = conn.execute("SELECT COUNT(*) FROM questions WHERE answer!='' AND img_unresolved=0").fetchone()[0]
+        mode = "仅完整题" if COMPLETE_ONLY else "全部题(含图形占位)"
+        print(f"  可刷题目: {bold(str(nc if COMPLETE_ONLY else n))} 道  "
+              f"{dim(f'[模式: {mode}]')}")
         print()
         print(f"  {cyan('1')}. 按模块 + 年份刷真题")
         print(f"  {cyan('2')}. 按模块随机刷题")
@@ -379,6 +424,7 @@ def menu_main(conn) -> None:
         print(f"  {cyan('4')}. 指定试卷逐题刷")
         print(f"  {cyan('5')}. 错题重练（本次会话）")
         print(f"  {cyan('6')}. 查看题库统计")
+        print(f"  {cyan('7')}. 切换题目范围（完整题 / 全部题）")
         print(f"  {cyan('q')}. 退出")
         raw = prompt("选择> ")
         if raw == "q":
@@ -406,6 +452,9 @@ def menu_main(conn) -> None:
                 print(yellow("本次会话还没有错题"))
         elif raw == "6":
             menu_stats(conn)
+        elif raw == "7":
+            COMPLETE_ONLY = not COMPLETE_ONLY
+            print(green(f"已切换为: {'仅完整题' if COMPLETE_ONLY else '全部题(含图形占位)'}"))
         else:
             print(red("无效选择"))
 
